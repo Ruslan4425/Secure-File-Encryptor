@@ -8,7 +8,10 @@ import struct
 import hashlib
 from pathlib import Path
 
-from argon2.low_level import hash_secret_raw, Type
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey,X25519PublicKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hashes
+
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -25,29 +28,22 @@ from cryptography.hazmat.primitives.serialization import (
 from cryptography.exceptions import InvalidSignature, InvalidTag
 
 MAGIC = b"AESS"
-VERSION = 2
+VERSION = 3
 CHUNK_SIZE = 64 * 1024  # 64 KB
-HEADER_FORMAT = ">4sBIII16s12s"
-HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 45 bytes
 
 BLAKE2B_DIGEST_SIZE = 32
-SALT_SIZE = 16
+
 NONCE_SIZE = 12
 KEY_SIZE = 32
 GCM_TAG_SIZE = 16
 ED25519_SIG_SIZE = 64
 
-# --- ARGON2ID PARAMETERS ---
-MIN_TIME_COST = 2
-MAX_TIME_COST = 10
-MIN_MEMORY_COST = 32768
-MAX_MEMORY_COST = 1048576
-MIN_PARALLELISM = 1
-MAX_PARALLELISM = 16
-
-ARGON_TIME_COST = 3
-ARGON_MEMORY_COST = 65536
-ARGON_PARALLELISM = 4
+PADDING_BLOCK_SIZE = 4096  # (4 KB)
+X25519_KEY_SIZE = 32
+KEY_ID_SIZE = 8
+WRAPPED_DEK_SIZE = KEY_SIZE + GCM_TAG_SIZE
+BASE_HEADER_FORMAT = ">4sB12s32sB"
+BASE_HEADER_SIZE = struct.calcsize(BASE_HEADER_FORMAT)
 
 PRIVATE_KEY_FILE = "signing_private.key"
 PUBLIC_KEY_FILE = "signing_public.key"
@@ -56,6 +52,67 @@ PUBLIC_KEY_FILE = "signing_public.key"
 # ==========================================
 # HELPER FUNCTIONS AND SECURITY
 # ==========================================
+
+def pad_data(data_chunk: bytes, block_size: int = PADDING_BLOCK_SIZE) -> bytes:
+
+    remainder = len(data_chunk) % block_size
+    
+    pad_len = block_size - remainder
+
+    return data_chunk + b"\x80" + bytes(pad_len - 1)
+
+def unpad_data(data_chunk: bytes) -> bytes:
+    
+    idx = data_chunk.rfind(b"\x80")
+
+    if idx == -1:
+        raise ValueError("Invalid padding")
+    if any(b != 0 for b in data_chunk[idx + 1:]):
+        raise ValueError("Invalid padding")
+
+    return data_chunk[:idx]
+
+def generate_recipient_keys(
+    priv_file: str = "encryption_private.key",
+    pub_file: str = "encryption_public.key"
+    ) -> None:
+
+        private_path = Path(priv_file)
+        public_path = Path(pub_file)
+
+        if private_path.exists() or public_path.exists():
+            raise ValueError("Encryption keys already exist. Delete or move the old ones first.")
+
+        key_pwd1 = get_password_bytearray("Enter a password to protect the X25519 private key")
+        key_pwd2 = get_password_bytearray("Repead password")
+
+        try:
+            if key_pwd1 != key_pwd2 or len(key_pwd1) == 0:
+                raise ValueError("Key password do not match or are empty.")
+
+            private_key = X25519PrivateKey.generate()
+            public_key = private_key.public_key()
+
+            private_bytes = private_key.private_bytes(
+                encoding = Encoding.PEM,
+                format = PrivateFormat.PKCS8,
+                encryption_algorithm= BestAvailableEncryption(bytes(key_pwd1))
+            )
+            public_bytes = public_key.public_bytes(
+                encoding= Encoding.PEM,
+                format= PublicFormat.SubjectPublicKeyInfo
+            )
+
+            atomic_write_secret(private_path,private_bytes)
+            public_path.write_bytes(public_bytes)
+        finally:
+            memory_cleaner(key_pwd1)
+            memory_cleaner(key_pwd2)
+
+        print("[+] Encryption keys successfully generated:")
+        print(f"    Private key: {priv_file}")
+        print(f"    Public key: {pub_file}")
+    
 
 def memory_cleaner(buffer: bytearray) -> None:
     """Clears the contents of a bytearray in memory."""
@@ -91,36 +148,6 @@ def get_password_bytearray(prompt: str) -> bytearray:
     """Securely prompts for a password and returns it as a mutable bytearray."""
     password_str = getpass.getpass(prompt)
     return bytearray(password_str.encode("utf-8"))
-
-
-def validate_argon2_params(time_cost: int, memory_cost: int, parallelism_cost: int) -> None:
-    """Validates Argon2id parameters from the file header to prevent DoS attacks."""
-    if not (MIN_TIME_COST <= time_cost <= MAX_TIME_COST):
-        raise ValueError(f"Invalid Time Cost value: {time_cost}")
-    if not (MIN_MEMORY_COST <= memory_cost <= MAX_MEMORY_COST):
-        raise ValueError(f"Invalid Memory Cost value: {memory_cost}")
-    if not (MIN_PARALLELISM <= parallelism_cost <= MAX_PARALLELISM):
-        raise ValueError(f"Invalid Parallelism value: {parallelism_cost}")
-
-
-def derive_key(
-    password: bytearray,
-    salt: bytes,
-    time_cost: int = ARGON_TIME_COST,
-    memory_cost: int = ARGON_MEMORY_COST,
-    parallelism_cost: int = ARGON_PARALLELISM,
-) -> bytearray:
-    return bytearray(
-        hash_secret_raw(
-            secret=bytes(password),
-            salt=salt,
-            time_cost=time_cost,
-            memory_cost=memory_cost,
-            parallelism=parallelism_cost,
-            hash_len=KEY_SIZE,
-            type=Type.ID,
-        )
-    )
 
 def generate_signing_keys() -> None:
 
@@ -205,23 +232,19 @@ def encrypt_file(input_file: str, output_file: str, password: bytearray) -> None
 
     print("[*] Loading signing key and generating parameters...")
     private_key = load_private_key()
-    salt = os.urandom(SALT_SIZE)
+  #  salt = os.urandom(SALT_SIZE)
     base_nonce = os.urandom(NONCE_SIZE)
     aes_key = None
 
     try:
         print("[*] Deriving encryption key using Argon2id...")
-        aes_key = derive_key(password, salt)
+        aes_key = None
         aes = AESGCM(bytes(aes_key))
 
         header = struct.pack(
             HEADER_FORMAT,
             MAGIC,
             VERSION,
-            ARGON_TIME_COST,
-            ARGON_MEMORY_COST,
-            ARGON_PARALLELISM,
-            salt,
             base_nonce,
         )
 
@@ -303,7 +326,7 @@ def decrypt_file(input_file: str, output_file: str) -> None:
             if version != VERSION:
                 raise ValueError(f"Unsupported format version: {version}.")
 
-            validate_argon2_params(time_cost, mem_cost, parallelism)
+       #     validate_argon2_params(time_cost, mem_cost, parallelism)
 
             hasher = hashlib.blake2b(digest_size=BLAKE2B_DIGEST_SIZE)
             hasher.update(header)
@@ -342,7 +365,7 @@ def decrypt_file(input_file: str, output_file: str) -> None:
                 raise ValueError("Password cannot be empty.")
 
             print("[*] Deriving key and decrypting...")
-            aes_key = derive_key(password, salt, time_cost, mem_cost, parallelism)
+            aes_key = None
             aes = AESGCM(bytes(aes_key))
 
             f_in.seek(HEADER_SIZE)
