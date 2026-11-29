@@ -112,6 +112,48 @@ def generate_recipient_keys(
         print("[+] Encryption keys successfully generated:")
         print(f"    Private key: {priv_file}")
         print(f"    Public key: {pub_file}")
+
+def compute_key_id(pub_key: X25519PublicKey) -> bytes:
+
+    return hashlib.blake2b(pub_key.public_bytes(Encoding.Raw, PublicFormat.Raw),digest_size=KEY_ID_SIZE)
+
+def load_recipient_public_key(path: str) -> X25519PublicKey:
+
+    pub_path = Path(path)
+
+    if not pub_path.exists():
+        raise FileNotFoundError("Recipient public key '{path}' not found")
+
+    key = load_pem_public_key(pub_path.read_bytes())
+
+    if not isinstance(key,X25519PublicKey):
+        raise TypeError("Key '{path}' is not a valid x25519 public key")
+    
+    return key
+
+def load_recipient_private_key(path: str) -> X25519PrivateKey:
+
+    priv_path = Path(path)
+
+    if not priv_path.exists():
+        raise FileNotFoundError("Recipient private key '{path}' not found")
+
+    if os.name == "posix":
+        mode = stat.S_IMODE(priv_path.stat().st_mode)
+        if mode != 0o600:
+            print("[!] Warning: insecure permissions ({oct(mode)}) for {path}. 0o600 is recommended.")
+
+    key_pwd = get_password_bytearray("Enter the private encryption key password")
+
+    try:
+        key_data = priv_path.read_bytes()
+        key = load_pem_private_key(key_data,bytes(key_pwd))
+
+        if not isinstance(key,X25519PrivateKey):
+            raise TypeError("Key '{path}' is not a valid X25519 private key")
+        return key
+    finally:
+        memory_cleaner(key_pwd)
     
 
 def memory_cleaner(buffer: bytearray) -> None:
@@ -219,12 +261,17 @@ def load_public_key() -> Ed25519PublicKey:
         raise FileNotFoundError(f"Public key '{PUBLIC_KEY_FILE}' not found.")
     return load_pem_public_key(pub_path.read_bytes())
 
-def encrypt_file(input_file: str, output_file: str, password: bytearray) -> None:
+def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[str]) -> None:
 
     input_path = Path(input_file)
     output_path = Path(output_file)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
 
+    if len(recipient_pub_paths) == 0:
+        raise ValueError("The list of user public keys is empty!")
+    if recipient_pub_paths > 255:
+        raise ValueError("The list of public keys of users exceeds 255 elements")
+    
     if not input_path.is_file():
         raise FileNotFoundError(f"Input file '{input_file}' not found.")
     if input_path.resolve() == output_path.resolve():
@@ -232,8 +279,12 @@ def encrypt_file(input_file: str, output_file: str, password: bytearray) -> None
 
     print("[*] Loading signing key and generating parameters...")
     private_key = load_private_key()
-  #  salt = os.urandom(SALT_SIZE)
+
+    recipient_pubs = 
+  
     base_nonce = os.urandom(NONCE_SIZE)
+    dek = os.urandom(KEY_SIZE)
+    eph_priv = X25519PrivateKey.generate()
     aes_key = None
 
     try:
