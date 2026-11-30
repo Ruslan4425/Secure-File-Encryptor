@@ -1,4 +1,3 @@
-
 import os
 import stat
 import argparse
@@ -30,20 +29,30 @@ from cryptography.exceptions import InvalidSignature, InvalidTag
 MAGIC = b"AESS"
 VERSION = 3
 CHUNK_SIZE = 64 * 1024  # 64 KB
+PADDING_BLOCK_SIZE = 4096 # 4 KB
+MAX_RECIPIENTS = 255
 
-BLAKE2B_DIGEST_SIZE = 32
-
-NONCE_SIZE = 12
+# Size
 KEY_SIZE = 32
+NONCE_SIZE = 12
 GCM_TAG_SIZE = 16
-ED25519_SIG_SIZE = 64
-
-PADDING_BLOCK_SIZE = 4096  # (4 KB)
 X25519_KEY_SIZE = 32
 KEY_ID_SIZE = 8
+BLAKE2b_DIGEST_SIZE = 32
+ED25519_SIG_SIZE = 64
 WRAPPED_DEK_SIZE = KEY_SIZE + GCM_TAG_SIZE
+HKDF_INFO = b"cryptostream-v3-dek-wrap"
+
+# STRUCT
 BASE_HEADER_FORMAT = ">4sB12s32sB"
 BASE_HEADER_SIZE = struct.calcsize(BASE_HEADER_FORMAT)
+
+SLOT_FORMAT = ">8s12s48s"
+SLOT_SIZE = struct.calcsize(SLOT_FORMAT)
+
+#File name
+RECIPIENT_PRIVATE_FILE = "encryption_private.key"
+RECIPIENT_PUBLIC_FILE = "encryption_public.key" 
 
 PRIVATE_KEY_FILE = "signing_private.key"
 PUBLIC_KEY_FILE = "signing_public.key"
@@ -72,13 +81,10 @@ def unpad_data(data_chunk: bytes) -> bytes:
 
     return data_chunk[:idx]
 
-def generate_recipient_keys(
-    priv_file: str = "encryption_private.key",
-    pub_file: str = "encryption_public.key"
-    ) -> None:
+def generate_recipient_keys() -> None:
 
-        private_path = Path(priv_file)
-        public_path = Path(pub_file)
+        private_path = Path(RECIPIENT_PRIVATE_FILE)
+        public_path = Path(RECIPIENT_PUBLIC_FILE)
 
         if private_path.exists() or public_path.exists():
             raise ValueError("Encryption keys already exist. Delete or move the old ones first.")
@@ -109,13 +115,11 @@ def generate_recipient_keys(
             memory_cleaner(key_pwd1)
             memory_cleaner(key_pwd2)
 
-        print("[+] Encryption keys successfully generated:")
-        print(f"    Private key: {priv_file}")
-        print(f"    Public key: {pub_file}")
+        print("[+] Encryption keys successfully generated")
 
 def compute_key_id(pub_key: X25519PublicKey) -> bytes:
 
-    return hashlib.blake2b(pub_key.public_bytes(Encoding.Raw, PublicFormat.Raw),digest_size=KEY_ID_SIZE)
+    return hashlib.blake2b(pub_key.public_bytes(Encoding.Raw, PublicFormat.Raw),digest_size=KEY_ID_SIZE).digest()
 
 def load_recipient_public_key(path: str) -> X25519PublicKey:
 
@@ -131,9 +135,9 @@ def load_recipient_public_key(path: str) -> X25519PublicKey:
     
     return key
 
-def load_recipient_private_key(path: str) -> X25519PrivateKey:
+def load_recipient_private_key() -> X25519PrivateKey:
 
-    priv_path = Path(path)
+    priv_path = Path(RECIPIENT_PRIVATE_FILE)
 
     if not priv_path.exists():
         raise FileNotFoundError("Recipient private key '{path}' not found")
@@ -229,6 +233,66 @@ def generate_signing_keys() -> None:
     print(f"    Private key: {PRIVATE_KEY_FILE}")
     print(f"    Public key: {PUBLIC_KEY_FILE}")
 
+def derive_kek(
+    shared_secret: bytearray,
+    ephemeral_pub_bytes: bytes,
+    recipient_pub_bytes: bytes
+    ) -> bytearray:
+        
+        hkdf = HKDF(
+            algorithm=hashes.SHA256(),
+            length=KEY_SIZE,
+            salt=ephemeral_pub_bytes + recipient_pub_bytes,
+            info=HKDF_INFO
+        )
+        return bytearray(hkdf.derive(bytes(shared_secret)))
+
+def wrap_dek_for_recipient(
+    dek: bytearray,
+    ephermial_priv: X25519PrivateKey,
+    recipient_pub: X25519PublicKey
+    ) -> bytes:
+
+        key_id = compute_key_id(recipient_pub)
+        eph_pub_bytes = ephermial_priv.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
+        rec_pub_bytes = recipient_pub.public_bytes(Encoding.Raw,PublicFormat.Raw)
+
+        shared_secret = bytearray(ephermial_priv.exchange(recipient_pub))
+
+        kek = None
+
+        try:
+            kek = derive_kek(shared_secret,eph_pub_bytes,rec_pub_bytes)
+            wrap_nonce = os.urandom(NONCE_SIZE)
+            wrapped_dek = AESGCM(bytes(kek)).encrypt(wrap_nonce,bytes(dek),key_id)
+            return struct.pack(SLOT_FORMAT,key_id,wrap_nonce,wrapped_dek)
+        finally:
+            memory_cleaner(shared_secret)
+            if kek is None:
+                memory_cleaner(kek)
+
+def unwrap_dek_for_recipient(
+    slot_bytes: bytes,
+    eph_pub_bytes: bytes,
+    recipient_priv: X25519PrivateKey
+    ) -> bytearray:
+
+        key_id, wrap_nonce,wrapped_dek = struct.unpack(SLOT_FORMAT,slot_bytes)
+        eph_pub = X25519PublicKey.from_public_bytes(eph_pub_bytes)
+        shared_secret = bytearray(recipient_priv.exchange(eph_pub))
+        rec_pub_bytes = recipient_priv.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
+
+        kek = None
+        try:
+            kek = derive_kek(shared_secret,eph_pub_bytes,rec_pub_bytes)
+            plaintext_dek = AESGCM(bytes(kek)).decrypt(wrap_nonce,wrapped_dek,key_id)
+            return bytearray(plaintext_dek)
+
+        finally:
+            memory_cleaner(shared_secret)
+            if kek is None:
+                memory_cleaner(kek)
+            
 
 def load_private_key() -> Ed25519PrivateKey:
 
@@ -269,7 +333,7 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
 
     if len(recipient_pub_paths) == 0:
         raise ValueError("The list of user public keys is empty!")
-    if recipient_pub_paths > 255:
+    if len(recipient_pub_paths) > MAX_RECIPIENTS:
         raise ValueError("The list of public keys of users exceeds 255 elements")
     
     if not input_path.is_file():
@@ -280,26 +344,36 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
     print("[*] Loading signing key and generating parameters...")
     private_key = load_private_key()
 
-    recipient_pubs = 
+    recipient_pubs = []
+    for path in recipient_pub_paths:
+        key = load_recipient_public_key(path)
+        recipient_pub_paths.append(key)
   
     base_nonce = os.urandom(NONCE_SIZE)
-    dek = os.urandom(KEY_SIZE)
-    eph_priv = X25519PrivateKey.generate()
-    aes_key = None
+    dek = bytearray(os.urandom(KEY_SIZE))
+    eph_priv = X25519PrivateKey.generate()  
 
     try:
-        print("[*] Deriving encryption key using Argon2id...")
-        aes_key = None
-        aes = AESGCM(bytes(aes_key))
-
-        header = struct.pack(
-            HEADER_FORMAT,
+        
+        aes = AESGCM(bytes(dek))
+        eph_pub = eph_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        
+        base_header = struct.pack(
+            BASE_HEADER_FORMAT,
             MAGIC,
             VERSION,
             base_nonce,
+            eph_pub,
+            len(recipient_pub_paths)
         )
 
-        hasher = hashlib.blake2b(digest_size=BLAKE2B_DIGEST_SIZE)
+        slots = b""
+        for rec_pub in recipient_pubs:
+            slots += wrap_dek_for_recipient(dek,eph_priv,rec_pub)
+
+        header = base_header + slots
+        
+        hasher = hashlib.blake2b(digest_size=BLAKE2b_DIGEST_SIZE)
         hasher.update(header)
 
         print("[*] Encrypting file...")
@@ -310,9 +384,13 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
             while True:
                 chunk = f_in.read(CHUNK_SIZE)
                 is_last = len(f_in.peek(1)) == 0
-
+                
                 chunk_nonce = derive_chunk_nonce(base_nonce, chunk_index)
                 aad = header + struct.pack(">Q?", chunk_index, is_last)
+
+                if is_last:
+                    chunk = pad_data(chunk)
+                
                 cipher_text = aes.encrypt(chunk_nonce, chunk, aad)
 
                 length_prefix = struct.pack(">I", len(cipher_text))
@@ -338,8 +416,7 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
             tmp_path.unlink()
         raise
     finally:
-        if aes_key is not None:
-            memory_cleaner(aes_key)
+            memory_cleaner(dek)
 
     print(f"[+] Encryption and signing completed. Result: '{output_file}'.")
 
