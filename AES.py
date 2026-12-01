@@ -135,9 +135,9 @@ def load_recipient_public_key(path: str) -> X25519PublicKey:
     
     return key
 
-def load_recipient_private_key() -> X25519PrivateKey:
+def load_recipient_private_key(recipient_private_file: str = RECIPIENT_PRIVATE_FILE) -> X25519PrivateKey:
 
-    priv_path = Path(RECIPIENT_PRIVATE_FILE)
+    priv_path = Path(recipient_private_file)
 
     if not priv_path.exists():
         raise FileNotFoundError("Recipient private key '{path}' not found")
@@ -268,7 +268,7 @@ def wrap_dek_for_recipient(
             return struct.pack(SLOT_FORMAT,key_id,wrap_nonce,wrapped_dek)
         finally:
             memory_cleaner(shared_secret)
-            if kek is None:
+            if kek is not None:
                 memory_cleaner(kek)
 
 def unwrap_dek_for_recipient(
@@ -348,7 +348,7 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
     for path in recipient_pub_paths:
         key = load_recipient_public_key(path)
         recipient_pub_paths.append(key)
-  
+        
     base_nonce = os.urandom(NONCE_SIZE)
     dek = bytearray(os.urandom(KEY_SIZE))
     eph_priv = X25519PrivateKey.generate()  
@@ -420,137 +420,116 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
 
     print(f"[+] Encryption and signing completed. Result: '{output_file}'.")
 
-def decrypt_file(input_file: str, output_file: str) -> None:
+def decrypt_file(input_file: str, output_file: str, recipient_priv_path: str = RECIPIENT_PRIVATE_FILE) -> None:
 
     encrypted_path = Path(input_file)
     output_path = Path(output_file)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
 
-    if not encrypted_path.is_file():
-        raise FileNotFoundError(f"File '{input_file}' not found.")
+    if not encrypted_path.exists():
+        raise FileNotFoundError("")
+
     if encrypted_path.resolve() == output_path.resolve():
-        raise ValueError("Input and output files cannot be the same.")
+        raise ValueError("")
 
     file_size = encrypted_path.stat().st_size
-    min_size = HEADER_SIZE + 4 + GCM_TAG_SIZE + ED25519_SIG_SIZE
-    if file_size < min_size:
-        raise ValueError("File is corrupted or has an invalid size.")
+    min_size = BASE_HEADER_SIZE + SLOT_SIZE + 4 + PADDING_BLOCK_SIZE + GCM_TAG_SIZE + ED25519_SIG_SIZE
 
-    public_key = load_public_key()
-    password = None
-    aes_key = None
+    if file_size < min_size:
+        raise ValueError("")
+
+    public_signing_key = load_public_key()
+    dek = None
 
     try:
         with open(encrypted_path, "rb") as f_in:
+            base_header = f_in.read(BASE_HEADER_SIZE)
 
-            print("[*] Verifying Ed25519 digital signature...")
-            header = f_in.read(HEADER_SIZE)
-            magic, version, time_cost, mem_cost, parallelism, salt, base_nonce = struct.unpack(
-                HEADER_FORMAT, header
-            )
+            magic, version, base_nonce, eph_pub_bytes, recipient_count = struct.unpack(BASE_HEADER_FORMAT,base_header)
 
             if magic != MAGIC:
-                raise ValueError("Invalid file format (MAGIC mismatch).")
+                raise ValueError("")
+
             if version != VERSION:
-                raise ValueError(f"Unsupported format version: {version}.")
+                raise ValueError("")
 
-       #     validate_argon2_params(time_cost, mem_cost, parallelism)
+            if recipient_count <= 0:
+                raise ValueError("")
 
-            hasher = hashlib.blake2b(digest_size=BLAKE2B_DIGEST_SIZE)
+            slots_total_size = recipient_count * SLOT_SIZE
+            full_header_size = BASE_HEADER_SIZE + slots_total_size
+
+            slots_data = f_in.read(slots_total_size)
+            header = base_header + slots_data
+
+            hasher = hashlib.blake2b(digest_size=BLAKE2b_DIGEST_SIZE)
             hasher.update(header)
 
-            bytes_left = file_size - HEADER_SIZE - ED25519_SIG_SIZE
+            bytes_left = file_size - len(header) - ED25519_SIG_SIZE
+
             while bytes_left > 0:
-                len_bytes = f_in.read(4)
-                if len(len_bytes) != 4:
-                    raise ValueError("Unexpected end of file while reading chunk length.")
-                bytes_left -= 4
 
-                (chunk_len,) = struct.unpack(">I", len_bytes)
-                if chunk_len > bytes_left:
-                    raise ValueError("File is truncated or corrupted (invalid chunk length).")
+                  len_bytes = f_in.read(4)
+                  
+                  if len_bytes != 4:
+                      raise ValueError("")
 
-                cipher_text = f_in.read(chunk_len)
-                if len(cipher_text) != chunk_len:
-                    raise ValueError("Failed to read the entire chunk.")
-                bytes_left -= chunk_len
+                  bytes_left -= 4
 
-                hasher.update(len_bytes)
-                hasher.update(cipher_text)
+                  (chunk_len,) = struct.unpack(">I",len_bytes)
 
+                  cipher_text = f_in.read(chunk_len)
+
+                  bytes_left -= chunk_len
+
+                  hasher.update(len_bytes)
+                  hasher.update(cipher_text)
+          
             signature = f_in.read(ED25519_SIG_SIZE)
             if len(signature) != ED25519_SIG_SIZE:
-                raise ValueError("Signature is missing or corrupted.")
+                raise ValueError("")
 
             try:
-                public_key.verify(signature, hasher.digest())
+                public_signing_key.verify(signature,hasher.digest())
             except InvalidSignature:
-                raise ValueError("SIGNATURE IS INVALID! The file has been modified or tampered with.")
+                raise ValueError("")
 
-            print("[+] Signature verified.")
-            password = get_password_bytearray("Enter the password to decrypt the file: ")
-            if len(password) == 0:
-                raise ValueError("Password cannot be empty.")
-
-            print("[*] Deriving key and decrypting...")
-            aes_key = None
-            aes = AESGCM(bytes(aes_key))
-
-            f_in.seek(HEADER_SIZE)
-            bytes_left = file_size - HEADER_SIZE - ED25519_SIG_SIZE
-            chunk_index = 0
-
-            with open(tmp_path, "wb") as f_out:
-                while bytes_left > 0:
-                    (chunk_len,) = struct.unpack(">I", f_in.read(4))
-                    bytes_left -= 4
-
-                    cipher_text = f_in.read(chunk_len)
-                    bytes_left -= chunk_len
-
-                    is_last = bytes_left == 0
-                    chunk_nonce = derive_chunk_nonce(base_nonce, chunk_index)
-                    aad = header + struct.pack(">Q?", chunk_index, is_last)
-
-                    try:
-                        plain_chunk = aes.decrypt(chunk_nonce, cipher_text, aad)
-                    except InvalidTag:
-                        raise ValueError("Decryption failed (incorrect password or corrupted chunk).")
-
-                    f_out.write(plain_chunk)
-                    chunk_index += 1
-
-                f_out.flush()
-                os.fsync(f_out.fileno())
-
-        os.replace(tmp_path, output_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-    finally:
-        if password is not None:
-            memory_cleaner(password)
-        if aes_key is not None:
-            memory_cleaner(aes_key)
-
-    print(f"[+] Decryption completed. Result saved to '{output_file}'.")
+            recipient_priv = load_recipient_private_key(recipient_priv_path)
+            my_key_id = compute_key_id(recipient_priv.public_key())
+            
+        
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="File encryption and signing utility (AES-256-GCM + Argon2id + Ed25519)"
+        description="File encryption and signing utility (AES-256-GCM + Ed25519)"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("keygen", help="Generate an Ed25519 signing key pair")
 
+    subparsers.add_parser("keygen-recipient", help= "Generate an X25519 recipient encryption key pair")
+
     enc_parser = subparsers.add_parser("encrypt", help="Encrypt and sign a file")
     enc_parser.add_argument("input", help="Input file")
     enc_parser.add_argument("output", help="Encrypted output file")
+    enc_parser.add_argument(
+        "-r",
+        "--recipient"
+        action="append",
+        dest="recipient_keys",
+        required=True,
+        help="Public key of recipient"
+    )
 
     dec_parser = subparsers.add_parser("decrypt", help="Verify signature and decrypt a file")
     dec_parser.add_argument("input", help="Encrypted file")
     dec_parser.add_argument("output", help="Decrypted output file")
+    dec_parser.add_argument(
+        "-k",
+        "--key",
+        default=RECIPIENT_PRIVATE_FILE,
+        help=f"Recipient X25519 private key (default: {RECIPIENT_PRIVATE_FILE})"
+    )
 
     args = parser.parse_args()
 
@@ -558,22 +537,18 @@ def main() -> None:
         if args.command == "keygen":
             generate_signing_keys()
 
+        elif args.comand == "keygen-recipient":
+            generate_recipient_keys()
+
         elif args.command == "encrypt":
-            pwd1 = get_password_bytearray("Enter a password to encrypt the file: ")
-            pwd2 = get_password_bytearray("Repeat password: ")
-            try:
-                if len(pwd1) == 0 or pwd1 != pwd2:
-                    raise ValueError("Passwords do not match or are empty.")
-                encrypt_file(args.input, args.output, pwd1)
-            finally:
-                memory_cleaner(pwd1)
-                memory_cleaner(pwd2)
+                encrypt_file(args.input, args.output, pwd1, args.reci)
 
         elif args.command == "decrypt":
-            decrypt_file(args.input, args.output)
+            decrypt_file(args.input, args.output,args.key)
 
     except Exception as e:
         print(f"[-] Error: {e}")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
