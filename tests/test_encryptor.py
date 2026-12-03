@@ -1,4 +1,3 @@
-
 import pytest
 import struct
 import stat
@@ -84,40 +83,8 @@ def test_atomic_write_secret_permissions(tmp_path):
 
     assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
 
-
-# GET PASSWORD BYTEARRAY
-
-def test_get_password_bytearray():
-    with patch("getpass.getpass", return_value="password1234532"):
-        result = test_As.get_password_bytearray("Enter password")
-
-    assert result == bytearray(b"password1234532")
-    assert isinstance(result, bytearray)
-
-
-def test_get_password_bytearray_special_characters():
-    password = "&%%&*)DF57734&^*"
-
-    with patch("getpass.getpass", return_value=password):
-        result = test_As.get_password_bytearray("Enter password")
-
-    assert result == bytearray(password.encode("utf-8"))
-
-
-# VALIDATE ARGON2 PARAMETERS
-
-def test_validate_argon2_params_valid():
-    result = test_As.validate_argon2_params(6, 65536, 4)
-    assert result is None
-
-
-def test_validate_argon2_params_invalid():
-    with pytest.raises(ValueError):
-        test_As.validate_argon2_params(44, 65536, 0)
-
-
+    
 # GENERATE SIGNING KEYS
-
 def test_generate_signing_keys_success(signing_keys_env):
     assert Path("signing_private.key").exists()
     assert Path("signing_public.key").exists()
@@ -159,7 +126,7 @@ def test_load_private_key_insecure_permissions(signing_keys_env, capsys):
         test_As.load_private_key()
 
     captured = capsys.readouterr()
-    assert "WARNING" in captured.out
+    assert "Warning: insecure permissions" in captured.out
 
     Path("signing_private.key").chmod(0o600)
 
@@ -191,4 +158,12 @@ def test_load_public_key_success(signing_keys_env):
 
     assert actual_pem == Path("signing_public.key").read_bytes()
 
+# pad_data and unpad_data
+@pytest.mark.parametrize("size",[0,1,15,4095,4096,4097,8192])
+def test_pad_and_upad_boundary_size(size):
+    raw = os.urandom(size)
+    padded = test_As.pad_data(raw)
 
+    assert len(padded) > len(raw)
+    assert len(padded) % test_As.PADDING_BLOCK_SIZE == 0
+    assert test_As.unpad_data(padded) == raw

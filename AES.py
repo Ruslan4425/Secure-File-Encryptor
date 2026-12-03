@@ -69,7 +69,7 @@ def unpad_data(data_chunk: bytes) -> bytes:
 def memory_cleaner(buffer: bytearray):
     if not isinstance(buffer, bytearray) or len(buffer) == 0:
         return
-    ptr = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+    ptr = (ctypes.c_char * len(buffer)).from_buffer(buffer)
     ctypes.memset(ptr, 0, len(buffer))
 
 
@@ -92,11 +92,6 @@ def atomic_write_secret(path: Path, data: bytes):
             path.unlink()
         raise
 
-
-def get_password_bytearray(prompt: str) -> bytearray:
-    password_str = getpass.getpass(prompt)
-    return bytearray(password_str.encode("utf-8"))
-
 def generate_recipient_keys(priv_file: str = RECIPIENT_PRIVATE_FILE, pub_file: str = RECIPIENT_PUBLIC_FILE):
     private_path = Path(priv_file)
     public_path = Path(pub_file)
@@ -104,36 +99,35 @@ def generate_recipient_keys(priv_file: str = RECIPIENT_PRIVATE_FILE, pub_file: s
     if private_path.exists() or public_path.exists():
         raise FileExistsError("Encryption keys already exist. Remove old files first.")
 
-    key_pwd1 = get_password_bytearray("Enter password for X25519 private key: ")
-    key_pwd2 = get_password_bytearray("Repeat password: ")
+    key_pwd1 = getpass.getpass("Enter password for X25519 private key: ").encode("utf-8")
+    key_pwd2 = getpass.getpass("Repeat password: ").encode("utf-8")
 
-    try:
-        if len(key_pwd1) == 0 or key_pwd1 != key_pwd2:
-            raise ValueError("Passwords do not match or empty")
 
-        private_key = X25519PrivateKey.generate()
-        public_key = private_key.public_key()
+    if len(key_pwd1) == 0 or key_pwd1 != key_pwd2:
+        raise ValueError("Passwords do not match or empty")
 
-        private_bytes = private_key.private_bytes(
-            encoding=Encoding.PEM,
-            format=PrivateFormat.PKCS8,
-            encryption_algorithm=BestAvailableEncryption(bytes(key_pwd1)),
-        )
-        public_bytes = public_key.public_bytes(
-            encoding=Encoding.PEM,
-            format=PublicFormat.SubjectPublicKeyInfo,
-        )
+    private_key = X25519PrivateKey.generate()
+    public_key = private_key.public_key()
 
-        atomic_write_secret(private_path, private_bytes)
-        public_path.write_bytes(public_bytes)
-    finally:
-        memory_cleaner(key_pwd1)
-        memory_cleaner(key_pwd2)
+    private_bytes = private_key.private_bytes(
+        encoding=Encoding.PEM,
+        format=PrivateFormat.PKCS8,
+        encryption_algorithm=BestAvailableEncryption(key_pwd1),
+    )
+    public_bytes = public_key.public_bytes(
+        encoding=Encoding.PEM,
+        format=PublicFormat.SubjectPublicKeyInfo,
+    )
 
+    atomic_write_secret(private_path, private_bytes)
+    public_path.write_bytes(public_bytes)
+
+    key_id = compute_key_id(public_key).hex()
     print(f"Encryption keys saved: {priv_file}, {pub_file}")
+    print(f"Recipient key ID: {key_id}")
 
 
-def compute_key_id(pub_key: X25519PublicKey) -> bytes:
+def compute_key_id(pub_key: X25519PublicKey | Ed25519PublicKey) -> bytes:
     return hashlib.blake2b(pub_key.public_bytes(Encoding.Raw, PublicFormat.Raw), digest_size=KEY_ID_SIZE).digest()
 
 
@@ -158,15 +152,12 @@ def load_recipient_private_key(recipient_private_file: str = RECIPIENT_PRIVATE_F
         if mode != 0o600:
             print(f"Warning: insecure permissions ({oct(mode)}) for {recipient_private_file}. 0o600 is recommended.")
 
-    key_pwd = get_password_bytearray("Enter private encryption key password: ")
-    try:
-        key = load_pem_private_key(priv_path.read_bytes(), bytes(key_pwd))
-        if not isinstance(key, X25519PrivateKey):
-            raise TypeError(f"Not an X25519 private key: {recipient_private_file}")
-        return key
-    finally:
-        memory_cleaner(key_pwd)
-
+    key_pwd = getpass.getpass("Enter private encryption key password: ").encode("utf-8")
+    
+    key = load_pem_private_key(priv_path.read_bytes(), key_pwd)
+    if not isinstance(key, X25519PrivateKey):
+        raise TypeError(f"Not an X25519 private key: {recipient_private_file}")
+    return key
 
 def generate_signing_keys():
     priv_path = Path(PRIVATE_KEY_FILE)
@@ -175,32 +166,30 @@ def generate_signing_keys():
     if priv_path.exists() or pub_path.exists():
         raise FileExistsError("Signing keys already exist. Remove old files first.")
 
-    key_pwd1 = get_password_bytearray("Enter password for Ed25519 private key: ")
-    key_pwd2 = get_password_bytearray("Repeat password: ")
+    key_pwd1 = getpass.getpass("Enter password for Ed25519 private key: ").encode("utf-8")
+    key_pwd2 = getpass.getpass("Repeat password: ").encode("utf-8")
 
-    try:
-        if len(key_pwd1) == 0 or key_pwd1 != key_pwd2:
-            raise ValueError("Passwords do not match or empty")
+    if len(key_pwd1) == 0 or key_pwd1 != key_pwd2:
+        raise ValueError("Passwords do not match or empty")
 
-        private_key = Ed25519PrivateKey.generate()
-        public_key = private_key.public_key()
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key()
 
-        private_bytes = private_key.private_bytes(
-            encoding=Encoding.PEM,
-            format=PrivateFormat.PKCS8,
-            encryption_algorithm=BestAvailableEncryption(bytes(key_pwd1)),
-        )
-        public_bytes = public_key.public_bytes(
-            encoding=Encoding.PEM,
-            format=PublicFormat.SubjectPublicKeyInfo,
-        )
+    private_bytes = private_key.private_bytes(
+        encoding=Encoding.PEM,
+        format=PrivateFormat.PKCS8,
+        encryption_algorithm=BestAvailableEncryption(key_pwd1),
+    )
+    public_bytes = public_key.public_bytes(
+        encoding=Encoding.PEM,
+        format=PublicFormat.SubjectPublicKeyInfo,
+    )
 
-        atomic_write_secret(priv_path, private_bytes)
-        pub_path.write_bytes(public_bytes)
-    finally:
-        memory_cleaner(key_pwd1)
-        memory_cleaner(key_pwd2)
+    atomic_write_secret(priv_path, private_bytes)
+    pub_path.write_bytes(public_bytes)
 
+    signing_id = compute_key_id(public_key).hex()
+    print(f"Signing key id: {signing_id}")
     print(f"Signing keys saved: {PRIVATE_KEY_FILE}, {PUBLIC_KEY_FILE}")
 
 
@@ -214,15 +203,12 @@ def load_private_key() -> Ed25519PrivateKey:
         if mode != 0o600:
             print(f"Warning: insecure permissions ({oct(mode)}) for {PRIVATE_KEY_FILE}. 0o600 is recommended.")
 
-    key_pwd = get_password_bytearray("Enter private signing key password: ")
-    try:
-        key = load_pem_private_key(priv_path.read_bytes(), password=bytes(key_pwd))
-        if not isinstance(key, Ed25519PrivateKey):
-            raise TypeError(f"Not an Ed25519 private key: {PRIVATE_KEY_FILE}")
-        return key
-    finally:
-        memory_cleaner(key_pwd)
-
+    key_pwd = getpass.getpass("Enter private signing key password: ").encode("utf-8")
+    
+    key = load_pem_private_key(priv_path.read_bytes(), password=key_pwd)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise TypeError(f"Not an Ed25519 private key: {PRIVATE_KEY_FILE}")
+    return key
 
 def load_public_key() -> Ed25519PublicKey:
     pub_path = Path(PUBLIC_KEY_FILE)
@@ -242,7 +228,7 @@ def derive_kek(shared_secret: bytearray, ephemeral_pub_bytes: bytes, recipient_p
         salt=ephemeral_pub_bytes + recipient_pub_bytes,
         info=HKDF_INFO,
     )
-    return bytearray(hkdf.derive(bytes(shared_secret)))
+    return bytearray(hkdf.derive(shared_secret))
 
 
 def wrap_dek_for_recipient(dek: bytearray, eph_priv: X25519PrivateKey, recipient_pub: X25519PublicKey) -> bytes:
@@ -256,7 +242,7 @@ def wrap_dek_for_recipient(dek: bytearray, eph_priv: X25519PrivateKey, recipient
     try:
         kek = derive_kek(shared_secret, eph_pub_bytes, rec_pub_bytes)
         wrap_nonce = os.urandom(NONCE_SIZE)
-        wrapped_dek = AESGCM(bytes(kek)).encrypt(wrap_nonce, bytes(dek), key_id)
+        wrapped_dek = AESGCM(kek).encrypt(wrap_nonce, dek, key_id)
         return struct.pack(SLOT_FORMAT, key_id, wrap_nonce, wrapped_dek)
     finally:
         memory_cleaner(shared_secret)
@@ -274,7 +260,7 @@ def unwrap_dek_for_recipient(slot_bytes: bytes, eph_pub_bytes: bytes, recipient_
     try:
         kek = derive_kek(shared_secret, eph_pub_bytes, rec_pub_bytes)
         try:
-            plaintext_dek = AESGCM(bytes(kek)).decrypt(wrap_nonce, wrapped_dek, key_id)
+            plaintext_dek = AESGCM(kek).decrypt(wrap_nonce, wrapped_dek, key_id)
         except InvalidTag:
             raise ValueError("Failed to unwrap DEK: wrong key or corrupted slot")
         return bytearray(plaintext_dek)
@@ -306,6 +292,7 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
             raise ValueError(f"Duplicate recipient key: {path}")
         seen_ids.add(key_id)
         recipient_pubs.append(key)
+        print(f"Load recipient '{path}' Key ID: {key_id.hex()}")
 
     private_key = load_private_key()
     base_nonce = os.urandom(NONCE_SIZE)
@@ -313,7 +300,7 @@ def encrypt_file(input_file: str, output_file: str, recipient_pub_paths: list[st
     eph_priv = X25519PrivateKey.generate()
 
     try:
-        aes = AESGCM(bytes(dek))
+        aes = AESGCM(dek)
         eph_pub = eph_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
         base_header = struct.pack(
@@ -386,11 +373,12 @@ def decrypt_file(input_file: str, output_file: str, recipient_priv_path: str = R
         raise ValueError("File is too small or corrupted")
 
     public_signing_key = load_public_key()
+    signing_id = compute_key_id(public_signing_key).hex()
+    print(f"Verifying signature with signing key id: {signing_id}")
     dek = None
 
     try:
         with open(encrypted_path, "rb") as f_in:
-            print("Verifying signature...")
             base_header = f_in.read(BASE_HEADER_SIZE)
             magic, version, base_nonce, eph_pub_bytes, recipient_count = struct.unpack(
                 BASE_HEADER_FORMAT, base_header
@@ -457,7 +445,7 @@ def decrypt_file(input_file: str, output_file: str, recipient_priv_path: str = R
                 raise ValueError("Access denied: no matching slot for your key")
 
             dek = unwrap_dek_for_recipient(matched_slot, eph_pub_bytes, recipient_priv)
-            aes_key = AESGCM(bytes(dek))
+            aes_key = AESGCM(dek)
 
             print("Decrypting...")
             f_in.seek(full_header_size)
