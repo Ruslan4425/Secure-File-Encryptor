@@ -167,3 +167,65 @@ def test_pad_and_upad_boundary_size(size):
     assert len(padded) > len(raw)
     assert len(padded) % test_As.PADDING_BLOCK_SIZE == 0
     assert test_As.unpad_data(padded) == raw
+
+def test_pad_data_exact_block_adds_full_padding_block():
+    raw = b"1" * test_As.PADDING_BLOCK_SIZE
+    padded = test_As.pad_data(raw)
+
+    assert len(padded) == test_As.PADDING_BLOCK_SIZE * 2
+    assert padded[test_As.PADDING_BLOCK_SIZE] == 0x80
+    assert test_As.unpad_data(padded) == raw
+
+def test_unpad_data_missing_marker():
+    corrupted = b"\x00" * test_As.PADDING_BLOCK_SIZE
+    
+    with pytest.raises(ValueError, match="marker not found"):
+        test_As.unpad_data(corrupted)
+
+def test_unpad_data_non_zero_after_marker():
+
+    padded = bytearray(test_As.pad_data(b"test", 64))
+
+    padded[-1] = 0x01
+
+    with pytest.raises(ValueError):
+        test_As.unpad_data(padded)
+
+def test_generate_and_load_recipient_keys_success(tmp_path,monkeypatch):
+
+    monkeypatch.chdir(tmp_path)
+
+    with patch("getpass.getpass", side_effect=["1234","1234"]):
+        test_As.generate_recipient_keys()
+
+    private_path = Path(test_As.RECIPIENT_PRIVATE_FILE)
+    public_path = Path(test_As.RECIPIENT_PUBLIC_FILE)
+
+    assert private_path.exists()
+    assert public_path.exists()
+
+    if os.name == "posix":
+        assert stat.S_IMODE(private_path.stat().st_mode) == 0o600
+
+    public_key = test_As.load_recipient_public_key(public_path)
+
+    assert len(test_As.compute_key_id(public_key)) == test_As.KEY_ID_SIZE
+
+def test_generate_recipient_keys_already_exist(tmp_path,monkeypatch):
+
+    Path(test_As.RECIPIENT_PRIVATE_FILE).write_bytes(b"data")
+    Path(test_As.RECIPIENT_PUBLIC_FILE).write_bytes(b"data")
+
+    with pytest.raises(FileExistsError):
+        test_As.generate_recipient_keys()
+
+def test_load_recipient_public_key_wrong_type(signing_keys_env):
+
+    with pytest.raises(TypeError, match="Not an X25519 public key"):
+        test_As.load_recipient_public_key(test_As.PUBLIC_KEY_FILE)
+    
+def test_load_recipient_private_key_wrong_type(signing_keys_env):
+
+    with patch("getpass.getpass", return_value="password1234"):
+        with pytest.raises(TypeError, match="Not an X25519 private key"):
+            test_As.load_recipient_private_key(test_As.PRIVATE_KEY_FILE)
